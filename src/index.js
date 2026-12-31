@@ -43,6 +43,7 @@ import { isSpc, readSpc, readSpcFile, runSpc, spcBrr } from './snes.js';
 import { SOUND_MAX_SECONDS, SOUND_RATE, fft, hzNote, measurePlay, noteStarts, palettePng, pitchAt, renderPlay, soloSong, soundEngine, spectrogramPng, wavBytes } from './sound.js';
 import { checkInput, makeToolApi, plainJson, schema, toolInfo } from '../lib/tools.mjs';
 import { API_TOOLS, API_VERSION, apiSession, buildApi, cellToJson, extraToJson, deepCopy, fileKind, fileSongs, fromBase64, giveWave, readAnySong, remember, setOperatorField, toBase64, undoStep } from './api.js';
+import { MidiTake, midiEmptyChannels, midiRecordGrid, midiNearestRow, midiTakePlan, writeMidiTake } from './record-midi.js';
 import { mcpContent, registerWebMcp } from '../lib/webmcp.mjs';
 
 const RSNG = {
@@ -52,6 +53,7 @@ const RSNG = {
   readSpc, isSpc, readSpcFile, runSpc, Spc700, spcBrr,
   makeToolApi, plainJson, schema, toolInfo,
   API_TOOLS, API_VERSION, apiSession, buildApi, cellToJson, checkInput, extraToJson, deepCopy, fileKind, fileSongs, fromBase64, giveWave, readAnySong, remember, setOperatorField, toBase64, undoStep,
+  MidiTake, midiEmptyChannels, midiRecordGrid, midiNearestRow, midiTakePlan, writeMidiTake,
   mcpContent, registerWebMcp,
   adler32, deflate, zlibDeflate, decodePng, encodePng, isPng, base64ToBytes, bytesToBase64,
   KINDS, appUrl, fileAddress, kindOfFileName, readAddress,

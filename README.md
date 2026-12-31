@@ -276,6 +276,45 @@ top-level declarations, and top-level names unique across `src/`.
   it again at the next row the same way, with the new timing (the notes
   sounding then are cut).
 
+## Recording from a MIDI keyboard (Web MIDI)
+
+In a browser that supports the [Web MIDI API](https://developer.mozilla.org/en-US/docs/Web/API/Web_MIDI_API),
+open Voices over HTTPS (or localhost), connect a MIDI keyboard or controller,
+and select the instrument, order position, row and first channel in the
+tracker. Click **● MIDI…**, **Connect MIDI** and grant access. No system
+exclusive access is requested; MIDI messages stay in the page.
+
+- Pick an input, MIDI channel (or All), and how many consecutive empty
+  tracker channels to reserve for the take. Each voice needs its own
+  channel; to record more parts, choose another unused channel or add
+  channels, up to 16. Existing cells are not overwritten.
+- Click **Record**. A four-beat count-in, metronome and the existing song
+  playing once from the cursor are optional. The selected instrument is
+  monitored live by a separate instance of the same WASM synth, so the
+  backing track keeps its own voices. The backing track does not loop;
+  recording can continue beyond its end.
+- Notes, velocity and release times (including sustain pedal) are captured
+  from MIDI message timestamps. The take follows the song's tempo changes,
+  including extra tempo commands, and snaps both ends of a note to the
+  nearest tracker row (at least one row long). Finer timing requires fewer
+  ticks per row. Notes which cannot fit the chosen polyphony or grid are
+  counted in the status, not silently allowed to overwrite another voice.
+- **Finish take** writes the recorded notes into native patterns, adding
+  patterns after the end if needed. If a pattern is reused in the order,
+  a private copy is made for each recorded position. The whole take is one
+  undo step. **Discard take** writes nothing. Device disconnect or leaving
+  the tab finishes the take; changing the song during a take cancels it.
+  Save as usual to get an ordinary `.rsng` file.
+
+MIDI access is optional and permission-controlled. A browser without Web
+MIDI can still use the tracker and import MIDI files. This is row-quantized
+note recording, not external MIDI clock sync or sample-accurate capture;
+program changes, pitch bend, aftertouch and other controller automation
+are not recorded. Monitoring/backing latency depends on the browser and
+its audio device. The device-independent capture, tempo grid, polyphonic
+packing, pattern extension, native playback and undo are tested with
+synthetic messages in `test/midi-record.test.mjs`.
+
 ## Scripts and AI agents
 
 The page is a wrapper on the API in `src/api.js`, which has no browser code:
@@ -346,7 +385,7 @@ channels or only some (the others keep their tempo changes):
 
 ## Tests
 
-`npm test` runs `test/rsng.test.mjs` and `test/api.test.mjs`; CI runs both on
+`npm test` runs `test/rsng.test.mjs`, `test/api.test.mjs`, `test/midi-record.test.mjs` and `test/library.test.mjs`; CI runs both on
 every push and pull request. `test/api.test.mjs` checks every tool, bad
 input (refused, nothing changed), undo back through every kind of edit byte
 for byte, the three WebMCP forms on stand-ins, the MCP server over stdio,
