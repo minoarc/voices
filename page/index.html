@@ -75,6 +75,8 @@
   .algo svg .fb { stroke: var(--fx); fill: none; stroke-dasharray: 3 2; }
   .algo .txt { font-size: 12.5px; color: var(--dim); }
   #cellinfo button { font-size: 12px; padding: 1px 8px; margin-left: 8px; }
+  #midi-dialog { width: min(460px, calc(100vw - 32px)); }
+  #midi-status { margin-top: 12px; min-height: 2em; }
   footer.error { color: var(--warn); }
 </style>
 </head>
@@ -91,6 +93,7 @@
   <button id="playsong" class="primary" title="Enter: the song from this order position">▶ Song</button>
   <button id="playpat" title="Space: this pattern, looping">▶ Pattern</button>
   <button id="stop" title="Escape">■ Stop</button>
+  <button id="midi-btn" title="Record a MIDI keyboard or controller">● MIDI…</button>
   <label class="inline"><input type="checkbox" id="follow" checked> follow</label>
   <button id="spectro" title="This order position as a spectrogram, rendered by the engine (and as a WAV file to download)">Spectrogram</button>
   <span class="sep"></span>
@@ -162,6 +165,26 @@
   </aside>
 </div>
 <footer id="status">Ready.</footer>
+
+<dialog id="midi-dialog">
+  <h3>Record MIDI</h3>
+  <p class="sub" id="midi-target"></p>
+  <div class="form">
+    <label for="midi-input">MIDI input</label><select id="midi-input"></select>
+    <label for="midi-channel">MIDI channel</label><select id="midi-channel"><option value="-1">All</option></select>
+    <label for="midi-voices">Tracker channels</label><select id="midi-voices"></select>
+    <label for="midi-backing">Play song</label><input id="midi-backing" type="checkbox" checked style="width:auto">
+    <label for="midi-count">4-beat count-in</label><input id="midi-count" type="checkbox" checked style="width:auto">
+    <label for="midi-click">Metronome</label><input id="midi-click" type="checkbox" checked style="width:auto">
+  </div>
+  <p class="sub" id="midi-status" role="status" aria-live="polite"></p>
+  <div class="row" style="justify-content:flex-end; margin-top:12px">
+    <button id="midi-connect" type="button">Connect MIDI</button>
+    <button id="midi-cancel" type="button">Cancel</button>
+    <button id="midi-record" type="button" class="primary" disabled>● Record</button>
+    <button id="midi-finish" type="button" class="primary" hidden>■ Finish take</button>
+  </div>
+</dialog>
 
 <dialog id="extras">
   <h3 id="x-title">Extra commands</h3>
@@ -282,12 +305,16 @@ const M = MinoarcStore;
 let project = null, file = null, known = null, loadingFile = false, elsewhere = false;
 let playing = null;          // { mode, start, rows: [[orderIndex, rows]...], loopRow }
 let playRow = -1, playOrder = -1;
+let midiAccess = null, midiRun = null, midiConnecting = false;
 
 // ---------------------------------------------------------------- the engine
-let ctx = null, node = null, ready = null;
+let ctx = null, node = null, ready = null, workletLoaded = false;
 async function workletNode() {
-  const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
-  await ctx.audioWorklet.addModule(url);
+  if (!workletLoaded) {
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
+    try { await ctx.audioWorklet.addModule(url); workletLoaded = true; }
+    finally { URL.revokeObjectURL(url); }
+  }
   return new AudioWorkletNode(ctx, 'rsng-player', { numberOfInputs: 0, outputChannelCount: [2] });
 }
 function pageNode() {
@@ -301,20 +328,41 @@ function pageNode() {
   sp.port = { postMessage: (m) => proc.message(m), set onmessage(f) { toPage.onmessage = f; } };
   return sp;
 }
+// A second, independent copy of the synth is used for MIDI monitoring, so
+// the incoming notes never steal any voice from the song being played.
+async function audioNode(destination) {
+  let n;
+  if (location.protocol === 'file:') n = pageNode();
+  else { try { n = await workletNode(); } catch (e) { n = pageNode(); } }
+  n.connect(destination);
+  const bytes = Uint8Array.from(atob(WASM_B64), (c) => c.charCodeAt(0)).buffer;
+  try { await audioReply(n, 'ready', { type: 'wasm', bytes }, [bytes]); }
+  catch (e) { n.disconnect(); throw e; }
+  n.port.onmessage = null;
+  n.port.postMessage({ type: 'set', volume: 255, tempo: 128 });
+  return n;
+}
+// Wait for one engine reply; a failed worklet cannot leave Record disabled forever.
+function audioReply(n, type, message, transfer) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { n.port.onmessage = null; reject(new Error('The audio engine did not reply.')); }, 10000);
+    n.port.onmessage = (ev) => {
+      if (ev.data.type !== type) return;
+      clearTimeout(timeout); n.port.onmessage = null;
+      if (ev.data.ok === false || ev.data.err) reject(new Error('Audio engine error' + (ev.data.err ? ' ' + ev.data.err : '') + '.'));
+      else resolve(ev.data);
+    };
+    try { n.port.postMessage(message, transfer); }
+    catch (e) { clearTimeout(timeout); n.port.onmessage = null; reject(e); }
+  });
+}
 async function audio() {
   if (ready) return ready;
   ready = (async () => {
     ctx = new AudioContext({ sampleRate: 48000 });
-    if (location.protocol === 'file:') node = pageNode();
-    else { try { node = await workletNode(); } catch (e) { node = pageNode(); } }
-    node.connect(ctx.destination);
-    const bytes = Uint8Array.from(atob(WASM_B64), (c) => c.charCodeAt(0)).buffer;
-    await new Promise((res, rej) => {
-      node.port.onmessage = (ev) => { if (ev.data.type === 'ready') ev.data.ok ? res() : rej(new Error('the engine did not start')); };
-      node.port.postMessage({ type: 'wasm', bytes }, [bytes]);
-    });
+    workletLoaded = false;
+    node = await audioNode(ctx.destination);
     node.port.onmessage = (ev) => onEngine(ev.data);
-    node.port.postMessage({ type: 'set', volume: 255, tempo: 128 });
   })();
   ready.catch(() => { ready = null; });
   return ready;
@@ -332,7 +380,10 @@ function load(bytes, start) {
   node.port.postMessage({ type: 'load', bytes: b, start, id: ++loadId }, [b]);
 }
 function onEngine(m) {
-  if (m.type === 'loaded' && m.err) status('The engine refused the song (error ' + m.err + ')', true);
+  if (m.type === 'loaded' && m.err) {
+    if (midiRun && m.id === loadId) { endMidi(false, 'The engine refused the backing song (error ' + m.err + ').'); return; }
+    status('The engine refused the song (error ' + m.err + ')', true);
+  }
   if (m.type !== 'status' || !playing || m.id !== loadId) return;
   if (m.state !== PLAYING) { playing = null; playRow = playOrder = -1; renderGrid(); renderOrder(); return; }
   // where the song is: rows since the start, round the loop
@@ -354,7 +405,8 @@ function onEngine(m) {
 // it, has changed.
 let chased = {};
 async function play(mode, k = cur.order, row = 0) {
-  if (!(await engine())) return false;
+  if (midiRun) endMidi(false, 'Recording cancelled by playback.');
+  if (!(await engine()) || midiRun) return false;
   const only = mode === 'pattern', len = (i) => song.patterns[song.order[i]].rows;
   // the order positions as the play runs through them (R.playOrder, as compiled)
   const { seq, loopAt } = row && !only ? R.playOrder(song, k + 1) : R.playOrder(song, k, only);
@@ -382,10 +434,13 @@ function playOn() {
   }
   play(playing.mode, k, row);
 }
-function stop() {
+function haltAudio() {
   if (node) node.port.postMessage({ type: 'command', command: MUSIC_STOP });
   playing = null; playRow = playOrder = -1;
-  renderGrid(); renderOrder();
+}
+function stop() {
+  if (midiRun) endMidi(false, 'Recording cancelled.');
+  haltAudio(); renderGrid(); renderOrder();
 }
 let heldKey = null;
 async function preview(note, code) {
@@ -397,6 +452,181 @@ async function preview(note, code) {
 function release(code) {
   if (node && code === heldKey) { node.port.postMessage({ type: 'note', voice: 15, instrument: cur.inst, note: 0, volume: 0, on: false }); heldKey = null; }
 }
+
+// ---------------------------------------------------------------- live MIDI
+// The device is opened only for a take, on a user's click. A take is
+// buffered until Finish, then written all at once to the browser's song.
+const midiDialog = () => $('midi-dialog');
+const midiStatus = (text) => { $('midi-status').textContent = text; };
+let midiTarget = null;
+function midiInputs() {
+  return midiAccess ? [...midiAccess.inputs.values()].filter((p) => p.state === 'connected') : [];
+}
+function midiControls() {
+  const running = !!midiRun, available = !!midiTarget && midiTarget.voices > 0 && !!song.instruments.length;
+  for (const id of ['midi-input', 'midi-channel', 'midi-voices', 'midi-backing', 'midi-count', 'midi-click', 'midi-connect']) $(id).disabled = running || (id === 'midi-connect' && midiConnecting);
+  $('midi-record').disabled = running || !available || !midiInputs().length;
+  $('midi-record').hidden = running;
+  $('midi-finish').hidden = !running;
+  $('midi-finish').disabled = !running || midiRun.start === null;
+  $('midi-cancel').textContent = running ? 'Discard take' : 'Close';
+}
+function refreshMidiInputs() {
+  const select = $('midi-input'), previous = select.value, inputs = midiInputs();
+  select.replaceChildren(...inputs.map((p) => Object.assign(document.createElement('option'), {
+    value: p.id, textContent: p.name || p.manufacturer || p.id,
+  })));
+  if (inputs.some((p) => p.id === previous)) select.value = previous;
+  if (midiRun && !inputs.includes(midiRun.input)) endMidi(true, 'MIDI device disconnected.');
+  else if (!midiRun && midiAccess) midiStatus(inputs.length ? 'Ready to record. Notes are snapped to the nearest row.' : 'No MIDI input found. Connect a keyboard or controller.');
+  midiControls();
+}
+async function connectMidi() {
+  if (midiConnecting || midiRun) return;
+  if (!navigator.requestMIDIAccess) { midiStatus('Web MIDI is not available here. Use a compatible browser over HTTPS or localhost.'); return; }
+  midiConnecting = true; midiControls(); midiStatus('Requesting MIDI access…');
+  try {
+    midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+    if (midiDialog().open) {
+      midiAccess.onstatechange = refreshMidiInputs;
+      refreshMidiInputs();
+    }
+  } catch (e) { midiStatus('Cannot access MIDI: ' + e.message); }
+  finally { midiConnecting = false; midiControls(); }
+}
+function openMidi() {
+  stop();
+  const voices = R.midiEmptyChannels(song, cur.ch);
+  midiTarget = { song, order: cur.order, row: cur.row, channel: cur.ch, instrument: cur.inst, voices };
+  $('midi-target').textContent = `From order ${R.hex2(cur.order)}, row ${R.hex2(cur.row)}, channel ${cur.ch + 1}; ` +
+    (song.instruments[cur.inst] ? song.instruments[cur.inst].name : 'no instrument') + '. ' +
+    (voices ? 'Only empty tracker channels are used. More patterns are added if needed.' : 'Select an unused channel with its own voice, or add channels before recording.');
+  $('midi-voices').replaceChildren(...Array.from({ length: voices }, (_, k) => Object.assign(document.createElement('option'), {
+    value: k + 1, textContent: k ? `${cur.ch + 1}–${cur.ch + k + 1} (${k + 1} voices)` : `${cur.ch + 1} (1 voice)`,
+  })));
+  $('midi-voices').value = Math.min(voices, 4);
+  midiDialog().showModal();
+  if (midiAccess) { midiAccess.onstatechange = refreshMidiInputs; refreshMidiInputs(); }
+  else { midiStatus('Connect MIDI to choose an input.'); midiControls(); }
+}
+// Close a take's port and monitor, even when starting audio was interrupted.
+function endMidi(commit, reason = '') {
+  const run = midiRun;
+  if (!run) return;
+  midiRun = null;
+  clearInterval(run.timer); clearInterval(run.clickTimer); clearTimeout(run.countTimer);
+  if (run.handler) run.input.removeEventListener('midimessage', run.handler);
+  if (run.input.close) run.input.close().catch(() => {});
+  for (const click of run.clicks) { try { click.stop(); } catch (e) {} }
+  if (run.take) run.take.finish(run.start === null ? 0 : performance.now() - run.start);
+  if (run.monitor) run.monitor.disconnect();
+  if (run.gain) run.gain.disconnect();
+  haltAudio();
+  let text = reason || 'Recording discarded.';
+  if (commit && run.start !== null && run.target.song === S.song) {
+    try {
+      const plan = R.midiTakePlan(run.grid, run.take.notes, run.target.channel, run.voices, run.target.instrument);
+      if (plan.recorded) { R.writeMidiTake(S, plan); songChanged(); }
+      const dropped = run.take.dropped + plan.dropped;
+      text = `${reason ? reason + ' ' : ''}${plan.recorded ? `Recorded ${plan.recorded} note${plan.recorded === 1 ? '' : 's'} (one undo step).` : 'No notes recorded.'}` +
+        (dropped ? ` ${dropped} note${dropped === 1 ? '' : 's'} did not fit the channels or row grid.` : '');
+    } catch (e) { text = 'Cannot write the MIDI take: ' + e.message; }
+  }
+  midiStatus(text); status(text); midiControls();
+  if (midiDialog().open) midiDialog().close();
+}
+async function startMidi() {
+  if (midiRun || !midiTarget || midiTarget.song !== song || !song.instruments[midiTarget.instrument]) return;
+  const target = midiTarget, input = midiInputs().find((p) => p.id === $('midi-input').value), voices = +$('midi-voices').value;
+  if (!input || !voices || voices > R.midiEmptyChannels(song, target.channel)) { midiStatus('Choose an input and empty tracker channels.'); return; }
+  const grid = R.midiRecordGrid(song, target.order, target.row);
+  if (grid.rows.length < 2) { midiStatus('There is no room to record a note and its release.'); return; }
+  const backing = $('midi-backing').checked ? R.writePlay(Object.assign({}, song, { loop: -1 }), target.order, false, {}, target.row) : null;
+  const run = midiRun = { target, input, grid, voices, start: null, monitor: null, gain: null, timer: 0, countTimer: 0, clickTimer: 0, clicks: new Set() };
+  midiControls(); midiStatus('Preparing audio…');
+  try {
+    if (!(await engine())) throw new Error('Audio could not start.');
+    if (midiRun !== run) return;
+    await input.open();
+    if (midiRun !== run) { if (midiRun?.input !== input) await input.close(); return; }
+    run.gain = ctx.createGain(); run.gain.gain.value = 0.5; run.gain.connect(ctx.destination);
+    const monitor = await audioNode(run.gain);
+    if (midiRun !== run) { monitor.disconnect(); return; }
+    run.monitor = monitor;
+    // Prepare only instruments and waves, not the backing song, in the
+    // monitoring engine. It has all sixteen voices free for live notes.
+    const previewSong = Object.assign(R.newSong(1), { instruments: song.instruments, waves: song.waves });
+    const bytes = R.writeSong(previewSong), buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    await audioReply(monitor, 'loaded', { type: 'load', bytes: buffer, start: false, id: 1 }, [buffer]);
+    if (midiRun !== run) return;
+    monitor.port.onmessage = null;
+    run.take = new R.MidiTake(voices, (n, on) => monitor.port.postMessage({ type: 'note', voice: n.voice, instrument: target.instrument, note: n.note, volume: n.volume, on }), +$('midi-channel').value);
+    run.handler = (e) => { if (midiRun === run && run.start !== null) run.take.message(e.data, e.timeStamp - run.start); };
+    input.addEventListener('midimessage', run.handler);
+    const click = (accent, when = ctx.currentTime) => {
+      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.frequency.value = accent ? 1200 : 800; gain.gain.setValueAtTime(0.13, when);
+      gain.gain.exponentialRampToValueAtTime(0.001, when + 0.04); osc.connect(gain); gain.connect(ctx.destination);
+      osc.onended = () => { osc.disconnect(); gain.disconnect(); run.clicks.delete(osc); };
+      run.clicks.add(osc); osc.start(when); osc.stop(when + 0.045);
+    };
+    const begin = () => {
+      if (midiRun !== run) return;
+      run.start = performance.now();
+      const audioStart = ctx.currentTime;
+      if (backing) load(backing, true);
+      if (midiRun !== run) return;
+      midiControls();
+      const update = () => {
+        const elapsed = performance.now() - run.start;
+        if (elapsed >= grid.rows[grid.rows.length - 1].ms) { endMidi(true, 'Recording reached the song limit.'); return; }
+        const r = grid.rows[R.midiNearestRow(grid, elapsed)];
+        midiStatus(`Recording · order ${R.hex2(r.order)}, row ${R.hex2(r.row)} · ${run.take.notes.length} notes` +
+          (run.take.dropped ? ` · ${run.take.dropped} dropped` : ''));
+      };
+      update(); if (midiRun !== run) return;
+      run.timer = setInterval(update, 250);
+      if ($('midi-click').checked) {
+        let beat = 0, lastClick = -Infinity;
+        // Schedule a little ahead using the audio clock. Fractional row
+        // positions are interpolated, so ticks/beat need not divide ticks/row.
+        const schedule = () => {
+          const now = ctx.currentTime;
+          for (;;) {
+            const r = beat * song.tpb / song.ticksPerRow, i = Math.floor(r);
+            if (i + 1 >= grid.rows.length) return;
+            const ms = grid.rows[i].ms + (r - i) * (grid.rows[i + 1].ms - grid.rows[i].ms), when = audioStart + ms / 1000;
+            if (when > now + 0.1) return;
+            if (when >= now - 0.05 && when - lastClick >= 0.05) { click(beat % 4 === 0, Math.max(now, when)); lastClick = when; }
+            beat++;
+          }
+        };
+        schedule(); run.clickTimer = setInterval(schedule, 50);
+      }
+    };
+    if ($('midi-count').checked) {
+      const beat = grid.rows[1].ms * song.tpb / song.ticksPerRow;
+      // A simple click and visual count-in at the tempo at the cursor.
+      let left = 4;
+      const count = () => {
+        if (midiRun !== run) return;
+        if (!left) { begin(); return; }
+        midiStatus(`Count-in: ${5 - left} / 4`);
+        click(left === 4); left--;
+        run.countTimer = setTimeout(count, beat);
+      };
+      count();
+    } else begin();
+  } catch (e) { if (midiRun === run) endMidi(false, 'Cannot start MIDI recording: ' + e.message); }
+}
+$('midi-btn').onclick = openMidi;
+$('midi-connect').onclick = connectMidi;
+$('midi-record').onclick = () => startMidi().catch((e) => midiStatus(e.message));
+$('midi-finish').onclick = () => endMidi(true);
+$('midi-cancel').onclick = () => midiRun ? endMidi(false) : midiDialog().close();
+midiDialog().addEventListener('cancel', (e) => { if (midiRun) { e.preventDefault(); endMidi(false); } });
+midiDialog().addEventListener('close', () => { if (midiRun) endMidi(false); if (midiAccess) midiAccess.onstatechange = null; $('gridwrap').focus(); });
+for (let ch = 0; ch < 16; ch++) $('midi-channel').add(new Option(ch + 1, ch));
 
 // ---------------------------------------------------------------- editing
 const pattern = () => song.patterns[song.order[cur.order]];
@@ -411,6 +641,8 @@ const setCells = (cells) => edit('setCells', { pattern: song.order[cur.order], c
 // Told by the API after every edit: a new song starts from the top; any
 // other edit keeps the cursor where it can be and redraws.
 function songChanged() {
+  if (midiRun) endMidi(false, 'Recording cancelled because the song changed.');
+  else if (midiDialog().open) midiDialog().close();
   if (S.song !== song) {
     stop();
     if (!loadingFile && project) {           // a new or opened song: kept as a new song of the project
@@ -1011,6 +1243,20 @@ const HELP_TABS = {
       runs until it repeats itself (the loop), falls silent, or to its ID666 length. Echo and pitch modulation are not
       carried over; noise plays as the synth's noise.</p>`,
 };
+HELP_TABS.MIDI = () => `
+    <p>Connect a MIDI keyboard or controller, put the cursor on the first row and channel to record, and select an instrument.
+      Click <b>● MIDI…</b>, then <b>Connect MIDI</b> and allow device access. Choose the input, MIDI channel (or All),
+      and how many consecutive empty tracker channels to use. Web MIDI needs a supporting browser and secure context
+      (HTTPS or localhost); the rest of Voices works without it.</p>
+    <p><b>Record</b> optionally counts in four beats and plays the existing song once from the cursor. Play your notes:
+      the selected instrument sounds as you play without using any of the backing song's voices. The optional metronome follows the
+      song tempo. Notes, velocity and releases
+      (including the sustain pedal) are recorded; note starts and ends snap to the nearest row, at least one row apart.
+      If the song ends, the take continues and new patterns are added as needed. Notes that cannot fit are counted.</p>
+    <p><b>Finish take</b> writes everything as one edit (undo with <kbd>Ctrl+Z</kbd> or <kbd>Cmd+Z</kbd>);
+      <b>Discard take</b> changes nothing. Only unused channels are offered, and reused patterns are copied for the recorded
+      positions, so earlier material is unchanged. Record more parts by selecting another empty channel. MIDI pitch bend,
+      program changes, other controller automation, clock sync and unquantized timing are not recorded.</p>`;
 HELP_TABS.Scripting = () => `
     <p>Voices can be driven by scripts and by AI agents, through the same tools as its own buttons. Every edit is
       one step of the same undo (<kbd>Ctrl+Z</kbd>), and the page shows it at once.</p>
@@ -1388,8 +1634,8 @@ $('sd-ok').onclick = async () => {
 };
 $('songdelete').addEventListener('close', () => $('gridwrap').focus());
 // The cursor and anything not yet written, kept when the page goes away or out of sight.
-window.addEventListener('pagehide', () => keepNow());
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keepNow(); });
+window.addEventListener('pagehide', () => { if (midiRun) endMidi(true, 'Recording ended when leaving the page.'); keepNow(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { if (midiRun) endMidi(true, 'Recording ended when leaving the tab.'); keepNow(); } });
 
 // ---------------------------------------------------------------- the API (document.minoarc.voices) and WebMCP
 // The page's own tools beside the API's: playing needs the page's engine.
